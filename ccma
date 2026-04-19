@@ -1,0 +1,230 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+# ABOUTME: Thin wrapper around `ant` that orchestrates a Managed Agent session end-to-end:
+# ABOUTME: upload files -> create session with mounts -> send outcome+rubric -> poll -> download artifacts.
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def ant(*args: str, capture: bool = True) -> dict | list | None:
+    """Invoke ant with JSON output. Returns parsed JSON, or None if capture=False."""
+    cmd = ["ant", "--format", "json", *args]
+    try:
+        result = subprocess.run(cmd, capture_output=capture, check=True, text=True)
+    except FileNotFoundError:
+        sys.exit("error: `ant` not found on PATH. Install with: brew install anthropics/tap/ant")
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"ant failed: {' '.join(cmd)}\n")
+        if e.stderr:
+            sys.stderr.write(e.stderr)
+        sys.exit(e.returncode)
+    if not capture:
+        return None
+    out = result.stdout.strip()
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        sys.stderr.write(f"could not parse ant output as JSON:\n{out}\n")
+        sys.exit(1)
+
+
+def check_auth() -> None:
+    if not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        sys.exit(
+            "error: ANTHROPIC_API_KEY is not set.\n"
+            "Get a key at https://platform.claude.com/settings/keys, then:\n"
+            '  export ANTHROPIC_API_KEY="sk-ant-api03-..."'
+        )
+
+
+def upload_files(paths: list[Path]) -> list[str]:
+    ids = []
+    for p in paths:
+        if not p.is_file():
+            sys.exit(f"error: not a file: {p}")
+        print(f"  uploading {p} ...", flush=True)
+        data = ant("beta:files", "upload", "--file", str(p))
+        ids.append(data["id"])
+    return ids
+
+
+def create_session(agent: str, env: str, file_ids: list[str], title: str | None) -> str:
+    args = [
+        "beta:sessions", "create",
+        "--agent", agent,
+        "--environment-id", env,
+    ]
+    for fid in file_ids:
+        args += ["--resource", json.dumps({"type": "file", "file_id": fid})]
+    if title:
+        args += ["--title", title]
+    data = ant(*args)
+    return data["id"]
+
+
+def send_outcome(session_id: str, description: str, rubric_content: str) -> None:
+    event = {
+        "type": "user.define_outcome",
+        "description": description,
+        "rubric": {"type": "text", "content": rubric_content},
+    }
+    ant(
+        "beta:sessions:events", "send",
+        "--session-id", session_id,
+        "--event", json.dumps(event),
+    )
+
+
+TERMINAL_OK = {"idle", "complete", "completed", "succeeded"}
+TERMINAL_BAD = {"failed", "errored", "error", "cancelled", "canceled"}
+
+
+def poll_session(session_id: str, interval: float, timeout: int) -> dict:
+    deadline = time.monotonic() + timeout
+    last_status = None
+    while time.monotonic() < deadline:
+        data = ant("beta:sessions", "retrieve", "--session-id", session_id)
+        status = str(data.get("status", "")).lower()
+        if status != last_status:
+            print(f"  [{time.strftime('%H:%M:%S')}] status={status or '?'}", flush=True)
+            last_status = status
+        if status in TERMINAL_OK:
+            return data
+        if status in TERMINAL_BAD:
+            sys.exit(f"session ended in status={status}")
+        time.sleep(interval)
+    sys.exit(f"timed out after {timeout}s; session_id={session_id}")
+
+
+def new_file_ids(listing: list[dict], seed: set[str]) -> list[dict]:
+    """Pure: return files whose id is not in seed. Extracted for testability."""
+    return [f for f in listing if f.get("id") and f["id"] not in seed]
+
+
+def list_session_files(session_id: str) -> list[dict]:
+    data = ant("beta:files", "list", "--scope-id", session_id, "--max-items", "-1")
+    if isinstance(data, dict):
+        return data.get("data", [])
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def download_file(file_id: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ant("beta:files", "download", "--file-id", file_id, "-o", str(dest), capture=False)
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    check_auth()
+    input_paths = [Path(p) for p in args.files]
+    rubric_path = Path(args.rubric)
+    if not rubric_path.is_file():
+        sys.exit(f"error: rubric file not found: {rubric_path}")
+    rubric_content = rubric_path.read_text()
+
+    print(f"uploading {len(input_paths)} input file(s)...")
+    input_ids = upload_files(input_paths)
+
+    print("creating session...")
+    session_id = create_session(args.agent, args.environment, input_ids, args.title)
+    print(f"  session_id={session_id}")
+
+    print("defining outcome + rubric...")
+    send_outcome(session_id, args.outcome, rubric_content)
+
+    print(f"polling (interval={args.poll_interval}s, timeout={args.timeout}s)...")
+    poll_session(session_id, args.poll_interval, args.timeout)
+
+    print("listing session artifacts...")
+    all_files = list_session_files(session_id)
+    produced = new_file_ids(all_files, set(input_ids))
+    if not produced:
+        print("  (no new files produced by the agent)")
+        return
+
+    out_dir = Path(args.output_dir)
+    print(f"downloading {len(produced)} artifact(s) to {out_dir}/")
+    for f in produced:
+        name = f.get("filename") or f["id"]
+        dest = out_dir / name
+        download_file(f["id"], dest)
+        print(f"  -> {dest}")
+
+
+def cmd_agent_create(args: argparse.Namespace) -> None:
+    check_auth()
+    system = Path(args.system_file).read_text() if args.system_file else args.system
+    cmd_args = ["beta:agents", "create", "--name", args.name, "--model", args.model]
+    if system:
+        cmd_args += ["--system", system]
+    data = ant(*cmd_args)
+    print(json.dumps(data, indent=2))
+
+
+def cmd_env_create(args: argparse.Namespace) -> None:
+    check_auth()
+    cmd_args = ["beta:environments", "create", "--name", args.name]
+    if args.config:
+        cmd_args += ["--config", args.config]
+    data = ant(*cmd_args)
+    print(json.dumps(data, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ccma",
+        description="Orchestrate Claude Managed Agent sessions end-to-end via the `ant` CLI.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    run = sub.add_parser(
+        "run",
+        help="upload files, start session, send outcome+rubric, poll, download artifacts",
+    )
+    run.add_argument("--agent", required=True, help="agent id")
+    run.add_argument("--environment", required=True, help="environment id")
+    run.add_argument("--files", nargs="+", required=True, help="input files to mount")
+    run.add_argument("--rubric", required=True, help="path to rubric/outcome-criteria file")
+    run.add_argument("--outcome", required=True, help="short description of the desired outcome")
+    run.add_argument("--output-dir", required=True, help="directory for downloaded artifacts")
+    run.add_argument("--title", default=None, help="optional session title")
+    run.add_argument("--poll-interval", type=float, default=5.0)
+    run.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
+    run.set_defaults(func=cmd_run)
+
+    agent = sub.add_parser("agent-create", help="convenience: create an agent")
+    agent.add_argument("--name", required=True)
+    agent.add_argument("--model", default="claude-opus-4-6")
+    g = agent.add_mutually_exclusive_group()
+    g.add_argument("--system", help="system prompt inline")
+    g.add_argument("--system-file", help="path to file containing system prompt")
+    agent.set_defaults(func=cmd_agent_create)
+
+    env = sub.add_parser("env-create", help="convenience: create an environment")
+    env.add_argument("--name", required=True)
+    env.add_argument("--config", help='JSON config for the environment (e.g. \'{"type":"cloud"}\')')
+    env.set_defaults(func=cmd_env_create)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
