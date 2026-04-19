@@ -30,6 +30,16 @@ def test_new_file_ids_skips_missing_id():
     assert [f["id"] for f in ccma.new_file_ids(listing, set())] == ["a", "b"]
 
 
+def test_new_file_ids_filters_non_downloadable():
+    listing = [
+        {"id": "input_copy", "downloadable": False},
+        {"id": "agent_output", "downloadable": True},
+        {"id": "no_flag_returned"},
+    ]
+    ids = [f["id"] for f in ccma.new_file_ids(listing, set())]
+    assert ids == ["agent_output", "no_flag_returned"]
+
+
 def test_parser_run_requires_all_core_flags():
     parser = ccma.build_parser()
     with pytest.raises(SystemExit):

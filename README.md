@@ -47,16 +47,25 @@ ccma run \
   --rubric      ./rubric.md             \
   --outcome     "Summarize each doc and score against the rubric" \
   --output-dir  ./results/              \
-  --title       "doc-triage-$(date +%F)"
+  --title       "doc-triage-$(date +%F)" \
+  --mode        outcome   # or: message
 ```
 
 What it does:
 
-1. Uploads every `--files` path via `ant beta:files upload`.
-2. Creates a session with `--agent` / `--environment`, mounting each uploaded file as a session resource.
-3. Sends a `user.define_outcome` event with the `--outcome` description and the contents of `--rubric` as the rubric text.
-4. Polls the session status every `--poll-interval` seconds (default 5) until it reaches `idle`, or fails, or hits `--timeout` (default 1800s).
-5. Lists the files scoped to the session, filters out the inputs you uploaded, and downloads every new artifact into `--output-dir/`.
+1. Uploads every `--files` path via the Files API (uses `curl` directly — see "ant quirks" below).
+2. Creates a session with `--agent` / `--environment`, mounting each uploaded file at `/mnt/session/uploads/<original_basename>` so the agent sees real filenames.
+3. Kicks the agent:
+   - `--mode outcome` (default): sends a `user.define_outcome` event with the `--outcome` description and the contents of `--rubric` as the rubric text. The platform grader evaluates each iteration against the rubric and loops until it is satisfied (or hits `max_iterations`).
+   - `--mode message`: sends a plain `user.message` with the outcome + rubric inline. No grader — the agent self-stops when it decides it's done. Use this if your account is not allowlisted for the Outcomes research preview.
+4. Polls the session until it reaches a terminal state:
+   - outcome mode: an `outcome_evaluations[*].result` lands on `satisfied` / `max_iterations_reached` / `failed` / `interrupted`.
+   - message mode: the session status transitions `running` → `idle`.
+5. Lists the files scoped to the session, keeps only `downloadable: true` entries (excludes the mounted input copies), and downloads each new artifact into `--output-dir/`.
+
+### Outcomes vs. plain messages
+
+The `user.define_outcome` + rubric grader is a [research preview feature](https://platform.claude.com/docs/en/managed-agents/define-outcomes). If your key isn't allowlisted, the API will reject the event — [request access](https://claude.com/form/claude-managed-agents), then use `--mode outcome`. Until then, `--mode message` gives you the same shape of session (files in, artifacts out), just without a separate grader scoring the result.
 
 ### Convenience helpers
 
@@ -89,11 +98,19 @@ uv run --with pytest python -m pytest tests/ -q
 
 Tests only cover the pure helpers and argparse — the API-touching paths are exercised by actually running against Managed Agents.
 
+## ant quirks worked around here
+
+Empirically, `ant` 1.2.1 has two behaviors that this wrapper papers over:
+
+- **`ant beta:files upload` sends the file with `Content-Type: application/json` instead of raw bytes**, which the Files API rejects with a 400 `invalid_request_error`. The wrapper uses `curl` for the upload step only.
+- **Beta headers are not auto-populated** for `beta:*` subcommands — you have to pass `--beta` explicitly. The wrapper attaches the full set (`managed-agents-2026-04-01`, `managed-agents-2026-04-01-research-preview`, `agent-api-2026-03-01`, `files-api-2025-04-14`) to every call.
+- **`--format json` on list endpoints emits JSONL**, not a single JSON document. The wrapper uses `--format raw` for `files list` so it can parse `{"data":[...]}`.
+
 ## Limitations
 
 - Polling uses `ant beta:sessions retrieve` in a loop; `ant beta:sessions:events stream` would be fewer API calls but needs more plumbing.
-- "Idle" is treated as success. If your agent can legitimately pause and wait for user input, the wrapper will download artifacts and exit anyway.
-- `agent-create` / `env-create` expose only the common flags. Use raw `ant` for the long tail.
+- `agent-create` / `env-create` expose only the common flags. Use raw `ant` for the long tail (tool configs, MCP servers, vault credentials, custom networking, etc.).
+- No resume / reconnect: if the wrapper is interrupted after session creation, the session keeps running remotely but the wrapper forgets its id. Re-run `ant beta:sessions list` to find it.
 
 ## License
 

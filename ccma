@@ -15,9 +15,21 @@ import time
 from pathlib import Path
 
 
+BETAS = [
+    "managed-agents-2026-04-01",
+    "managed-agents-2026-04-01-research-preview",
+    "agent-api-2026-03-01",
+    "files-api-2025-04-14",
+]
+
+
 def ant(*args: str, capture: bool = True) -> dict | list | None:
-    """Invoke ant with JSON output. Returns parsed JSON, or None if capture=False."""
-    cmd = ["ant", "--format", "json", *args]
+    """Invoke ant with JSON output. Returns parsed JSON, or None if capture=False.
+    Automatically appends required beta headers for Managed Agents + Files API."""
+    beta_args: list[str] = []
+    for b in BETAS:
+        beta_args += ["--beta", b]
+    cmd = ["ant", "--format", "json", *args, *beta_args]
     try:
         result = subprocess.run(cmd, capture_output=capture, check=True, text=True)
     except FileNotFoundError:
@@ -48,37 +60,82 @@ def check_auth() -> None:
         )
 
 
+def upload_file_curl(path: Path) -> str:
+    """Upload via curl + Files API. Works around a bug in `ant beta:files upload` (ant 1.2.1)
+    that sends the file with Content-Type: application/json instead of raw bytes."""
+    api_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN") or ""
+    cmd = [
+        "curl", "--fail-with-body", "-sS",
+        "https://api.anthropic.com/v1/files",
+        "-H", f"x-api-key: {api_key}",
+        "-H", "anthropic-version: 2023-06-01",
+        "-H", "anthropic-beta: files-api-2025-04-14,managed-agents-2026-04-01-research-preview",
+        "-F", f"file=@{path}",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, check=True, text=True)
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"upload failed for {path}:\n{e.stdout}{e.stderr}\n")
+        sys.exit(e.returncode)
+    try:
+        return json.loads(result.stdout)["id"]
+    except (KeyError, json.JSONDecodeError):
+        sys.exit(f"could not parse upload response: {result.stdout}")
+
+
 def upload_files(paths: list[Path]) -> list[str]:
     ids = []
     for p in paths:
         if not p.is_file():
             sys.exit(f"error: not a file: {p}")
         print(f"  uploading {p} ...", flush=True)
-        data = ant("beta:files", "upload", "--file", str(p))
-        ids.append(data["id"])
+        ids.append(upload_file_curl(p))
     return ids
 
 
-def create_session(agent: str, env: str, file_ids: list[str], title: str | None) -> str:
+def create_session(agent: str, env: str, files: list[tuple[str, str]], title: str | None) -> str:
+    """Create a session. `files` is a list of (file_id, original_basename) pairs; each
+    file is mounted at /mnt/session/uploads/<original_basename> so the agent sees the
+    real filename rather than the opaque file_id."""
     args = [
         "beta:sessions", "create",
         "--agent", agent,
         "--environment-id", env,
     ]
-    for fid in file_ids:
-        args += ["--resource", json.dumps({"type": "file", "file_id": fid})]
+    for fid, basename in files:
+        mount_path = f"/mnt/session/uploads/{basename}"
+        args += ["--resource", json.dumps({"type": "file", "file_id": fid, "mount_path": mount_path})]
     if title:
         args += ["--title", title]
     data = ant(*args)
     return data["id"]
 
 
-def send_outcome(session_id: str, description: str, rubric_content: str) -> None:
+def send_outcome(session_id: str, description: str, rubric_content: str) -> str:
+    """Send user.define_outcome event; returns the outcome_id echoed back by the API.
+    Requires the account to be allowlisted for the Outcomes research preview."""
     event = {
         "type": "user.define_outcome",
         "description": description,
         "rubric": {"type": "text", "content": rubric_content},
     }
+    resp = ant(
+        "beta:sessions:events", "send",
+        "--session-id", session_id,
+        "--event", json.dumps(event),
+    )
+    events = (resp or {}).get("events") if isinstance(resp, dict) else None
+    if events:
+        for e in events:
+            if isinstance(e, dict) and e.get("outcome_id"):
+                return e["outcome_id"]
+    return ""
+
+
+def send_message(session_id: str, outcome: str, rubric_content: str) -> None:
+    """Drive the agent with a plain user.message (works without Outcomes allowlist)."""
+    text = f"{outcome}\n\n--- Rubric (self-check against this before stopping) ---\n{rubric_content}"
+    event = {"type": "user.message", "content": [{"type": "text", "text": text}]}
     ant(
         "beta:sessions:events", "send",
         "--session-id", session_id,
@@ -86,34 +143,92 @@ def send_outcome(session_id: str, description: str, rubric_content: str) -> None
     )
 
 
-TERMINAL_OK = {"idle", "complete", "completed", "succeeded"}
-TERMINAL_BAD = {"failed", "errored", "error", "cancelled", "canceled"}
+TERMINAL_BAD = {"terminated", "failed", "errored", "error", "cancelled", "canceled"}
+TERMINAL_OUTCOME = {"satisfied", "max_iterations_reached", "failed", "interrupted"}
 
 
-def poll_session(session_id: str, interval: float, timeout: int) -> dict:
+def _find_outcome_result(data: dict, outcome_id: str) -> str | None:
+    evals = data.get("outcome_evaluations") or []
+    for ev in evals:
+        if not isinstance(ev, dict):
+            continue
+        if outcome_id and ev.get("outcome_id") != outcome_id:
+            continue
+        result = ev.get("result")
+        if result in TERMINAL_OUTCOME:
+            return result
+    return None
+
+
+def poll_session(session_id: str, outcome_id: str, interval: float, timeout: int, mode: str = "outcome") -> dict:
+    """Poll until the session finishes.
+    - mode=outcome: wait for a terminal outcome_evaluations result.
+    - mode=message: wait for session status to go running -> idle."""
     deadline = time.monotonic() + timeout
-    last_status = None
+    last_line: tuple[str, str] | None = None
+    saw_running = False
     while time.monotonic() < deadline:
         data = ant("beta:sessions", "retrieve", "--session-id", session_id)
         status = str(data.get("status", "")).lower()
-        if status != last_status:
-            print(f"  [{time.strftime('%H:%M:%S')}] status={status or '?'}", flush=True)
-            last_status = status
-        if status in TERMINAL_OK:
-            return data
+        result = _find_outcome_result(data, outcome_id) or ""
+        line = (status, result)
+        if line != last_line:
+            print(f"  [{time.strftime('%H:%M:%S')}] status={status or '?'} outcome={result or '(pending)'}", flush=True)
+            last_line = line
         if status in TERMINAL_BAD:
             sys.exit(f"session ended in status={status}")
+        if mode == "outcome":
+            if result:
+                if result in {"failed", "interrupted"}:
+                    sys.stderr.write(f"outcome ended with result={result}; continuing to download any artifacts\n")
+                return data
+        else:
+            if status == "running":
+                saw_running = True
+            if saw_running and status == "idle":
+                return data
         time.sleep(interval)
     sys.exit(f"timed out after {timeout}s; session_id={session_id}")
 
 
 def new_file_ids(listing: list[dict], seed: set[str]) -> list[dict]:
-    """Pure: return files whose id is not in seed. Extracted for testability."""
-    return [f for f in listing if f.get("id") and f["id"] not in seed]
+    """Pure: return files that look like agent-produced artifacts.
+    A session listing contains both the mounted input copies (downloadable=false) and
+    anything the agent wrote (downloadable=true). We return the latter, minus any
+    explicitly-seeded ids."""
+    out = []
+    for f in listing:
+        fid = f.get("id")
+        if not fid or fid in seed:
+            continue
+        if f.get("downloadable") is False:
+            continue
+        out.append(f)
+    return out
 
 
 def list_session_files(session_id: str) -> list[dict]:
-    data = ant("beta:files", "list", "--scope-id", session_id, "--max-items", "-1")
+    """List files scoped to a session. ant's `--format json` streams list items as JSONL,
+    so we use `--format raw` to get the underlying paginated response as a single JSON doc."""
+    beta_args: list[str] = []
+    for b in BETAS:
+        beta_args += ["--beta", b]
+    cmd = [
+        "ant", "--format", "raw",
+        "beta:files", "list",
+        "--scope-id", session_id,
+        "--max-items", "-1",
+        *beta_args,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, check=True, text=True)
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"files list failed:\n{e.stderr}\n")
+        sys.exit(e.returncode)
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        sys.exit(f"could not parse files list response:\n{result.stdout}")
     if isinstance(data, dict):
         return data.get("data", [])
     if isinstance(data, list):
@@ -136,16 +251,24 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     print(f"uploading {len(input_paths)} input file(s)...")
     input_ids = upload_files(input_paths)
+    mounts = list(zip(input_ids, [p.name for p in input_paths]))
 
     print("creating session...")
-    session_id = create_session(args.agent, args.environment, input_ids, args.title)
+    session_id = create_session(args.agent, args.environment, mounts, args.title)
     print(f"  session_id={session_id}")
 
-    print("defining outcome + rubric...")
-    send_outcome(session_id, args.outcome, rubric_content)
+    if args.mode == "outcome":
+        print("defining outcome + rubric...")
+        outcome_id = send_outcome(session_id, args.outcome, rubric_content)
+        if outcome_id:
+            print(f"  outcome_id={outcome_id}")
+    else:
+        print("sending user.message with outcome + rubric inline (mode=message)...")
+        send_message(session_id, args.outcome, rubric_content)
+        outcome_id = ""
 
     print(f"polling (interval={args.poll_interval}s, timeout={args.timeout}s)...")
-    poll_session(session_id, args.poll_interval, args.timeout)
+    poll_session(session_id, outcome_id, args.poll_interval, args.timeout, mode=args.mode)
 
     print("listing session artifacts...")
     all_files = list_session_files(session_id)
@@ -202,6 +325,13 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--title", default=None, help="optional session title")
     run.add_argument("--poll-interval", type=float, default=5.0)
     run.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
+    run.add_argument(
+        "--mode",
+        choices=["outcome", "message"],
+        default="outcome",
+        help="outcome: use user.define_outcome + rubric grader (requires research-preview access). "
+             "message: send rubric inline via user.message (works without allowlist, no grader).",
+    )
     run.set_defaults(func=cmd_run)
 
     agent = sub.add_parser("agent-create", help="convenience: create an agent")
